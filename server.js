@@ -6,12 +6,19 @@ const crypto = require('crypto');
 const PORT = Number(process.env.PORT) || 3000;
 const HOST = '0.0.0.0';
 
-const PUBLIC_DIR = path.join(__dirname, 'public');
 const DATA_DIR = process.env.DATA_DIR
   ? path.resolve(process.env.DATA_DIR)
   : path.join(__dirname, 'data');
 const DATA_FILE = path.join(DATA_DIR, 'cartas.json');
 const ADMIN_FILE = path.join(DATA_DIR, 'admin.json');
+
+// Armazenamento persistente opcional via Upstash Redis REST API (zero dependências)
+const UPSTASH_URL = (process.env.UPSTASH_REDIS_REST_URL || '').trim().replace(/\/+$/, '');
+const UPSTASH_TOKEN = (process.env.UPSTASH_REDIS_REST_TOKEN || '').trim();
+const USE_UPSTASH = Boolean(UPSTASH_URL && UPSTASH_TOKEN);
+
+const KEY_LETTERS = 'cartinhas_do_breno:cartas';
+const KEY_ADMIN = 'cartinhas_do_breno:admin';
 
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000; // 24 horas
 const revokedTokens = new Set();
@@ -36,6 +43,12 @@ const MIME_TYPES = {
   '.ico': 'image/x-icon',
   '.woff2': 'font/woff2'
 };
+
+const ROOT_PUBLIC_FILES = new Set(['index.html', 'styles.css', 'app.js']);
+
+// ========================
+// CRIPTOGRAFIA E SENHAS
+// ========================
 
 function hashPassword(password) {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -66,6 +79,10 @@ function generateRandomAdminPassword() {
   return `BRN-${raw.slice(0, 4)}-${raw.slice(4, 8)}`;
 }
 
+// ========================
+// CAMADA DE ARMAZENAMENTO (UPSTASH REDIS OU ARQUIVO LOCAL)
+// ========================
+
 function ensureDataDir() {
   if (!fs.existsSync(DATA_DIR)) {
     fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -79,49 +96,95 @@ function atomicWriteJson(filePath, data) {
   fs.renameSync(tmpFile, filePath);
 }
 
-function ensureAdminConfig() {
-  ensureDataDir();
-  if (process.env.ADMIN_PASSWORD && process.env.ADMIN_PASSWORD.trim().length >= 4) {
-    const envPass = process.env.ADMIN_PASSWORD.trim();
-    if (!fs.existsSync(ADMIN_FILE)) {
-      atomicWriteJson(ADMIN_FILE, {
-        senhaHash: hashPassword(envPass),
-        tokenSecret: crypto.randomBytes(32).toString('hex'),
-        criadaEm: new Date().toISOString(),
-        atualizadaEm: new Date().toISOString()
-      });
+async function upstashCommand(args) {
+  const res = await fetch(UPSTASH_URL, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${UPSTASH_TOKEN}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify(args)
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || data.error) {
+    throw new Error(`Erro no armazenamento Upstash: ${data.error || res.status}`);
+  }
+  return data.result;
+}
+
+async function storageReadJson(key, filePath) {
+  if (USE_UPSTASH) {
+    const raw = await upstashCommand(['GET', key]);
+    if (!raw) return null;
+    try {
+      return typeof raw === 'string' ? JSON.parse(raw) : raw;
+    } catch {
+      return null;
     }
+  }
+
+  ensureDataDir();
+  if (!fs.existsSync(filePath)) return null;
+  try {
+    const raw = fs.readFileSync(filePath, 'utf8');
+    return JSON.parse(raw);
+  } catch (err) {
+    console.error(`Erro ao ler ${filePath}:`, err);
+    return null;
+  }
+}
+
+async function storageWriteJson(key, filePath, value) {
+  if (USE_UPSTASH) {
+    await upstashCommand(['SET', key, JSON.stringify(value)]);
     return;
   }
-
-  if (!fs.existsSync(ADMIN_FILE)) {
-    const generated = generateRandomAdminPassword();
-    const now = new Date().toISOString();
-    atomicWriteJson(ADMIN_FILE, {
-      senhaHash: hashPassword(generated),
-      tokenSecret: crypto.randomBytes(32).toString('hex'),
-      criadaEm: now,
-      atualizadaEm: now
-    });
-    console.log('====================================================');
-    console.log(`SENHA DE ADMIN GERADA: ${generated}`);
-    console.log('Guarde esta senha! Somente o hash foi salvo em disco.');
-    console.log('====================================================');
-  }
+  atomicWriteJson(filePath, value);
 }
 
-function readAdminConfig() {
-  ensureAdminConfig();
-  const raw = fs.readFileSync(ADMIN_FILE, 'utf8');
-  const parsed = JSON.parse(raw);
-  if (!parsed.tokenSecret) {
-    parsed.tokenSecret = crypto.randomBytes(32).toString('hex');
-    atomicWriteJson(ADMIN_FILE, parsed);
+// ========================
+// ADMIN CONFIG E TOKENS
+// ========================
+
+async function ensureAdminConfig() {
+  const existing = await storageReadJson(KEY_ADMIN, ADMIN_FILE);
+  if (existing && existing.senhaHash) {
+    if (!existing.tokenSecret) {
+      existing.tokenSecret = crypto.randomBytes(32).toString('hex');
+      await storageWriteJson(KEY_ADMIN, ADMIN_FILE, existing);
+    }
+    return existing;
   }
-  return parsed;
+
+  const now = new Date().toISOString();
+  const envPass = process.env.ADMIN_PASSWORD && process.env.ADMIN_PASSWORD.trim().length >= 4
+    ? process.env.ADMIN_PASSWORD.trim()
+    : '';
+
+  const initialPass = envPass || generateRandomAdminPassword();
+  const config = {
+    senhaHash: hashPassword(initialPass),
+    tokenSecret: crypto.randomBytes(32).toString('hex'),
+    criadaEm: now,
+    atualizadaEm: now
+  };
+  await storageWriteJson(KEY_ADMIN, ADMIN_FILE, config);
+
+  if (!envPass) {
+    console.log('====================================================');
+    console.log(`SENHA DE ADMIN GERADA: ${initialPass}`);
+    console.log('Guarde esta senha! Somente o hash foi salvo.');
+    console.log('====================================================');
+  }
+
+  return config;
 }
 
-function verifyAdminPassword(password) {
+async function readAdminConfig() {
+  return ensureAdminConfig();
+}
+
+async function verifyAdminPassword(password) {
   if (typeof password !== 'string' || !password.trim()) return false;
   if (process.env.ADMIN_PASSWORD && process.env.ADMIN_PASSWORD.trim().length >= 4) {
     const expected = Buffer.from(process.env.ADMIN_PASSWORD.trim());
@@ -130,12 +193,12 @@ function verifyAdminPassword(password) {
       return true;
     }
   }
-  const config = readAdminConfig();
+  const config = await readAdminConfig();
   return verifyPassword(password.trim(), config.senhaHash);
 }
 
-function createAdminSession() {
-  const { tokenSecret } = readAdminConfig();
+async function createAdminSession() {
+  const { tokenSecret } = await readAdminConfig();
   const payload = Buffer.from(
     JSON.stringify({
       exp: Date.now() + SESSION_TTL_MS,
@@ -146,7 +209,7 @@ function createAdminSession() {
   return `${payload}.${sig}`;
 }
 
-function verifyAdminToken(token) {
+async function verifyAdminToken(token) {
   if (typeof token !== 'string' || !token || revokedTokens.has(token)) {
     return false;
   }
@@ -156,7 +219,7 @@ function verifyAdminToken(token) {
   const sig = token.slice(dotIdx + 1);
   if (!payload || !sig) return false;
 
-  const { tokenSecret } = readAdminConfig();
+  const { tokenSecret } = await readAdminConfig();
   const expectedSig = crypto.createHmac('sha256', tokenSecret).update(payload).digest('base64url');
   const a = Buffer.from(sig);
   const b = Buffer.from(expectedSig);
@@ -180,7 +243,11 @@ function parseCookies(req) {
     if (idx > 0) {
       const k = part.slice(0, idx).trim();
       const v = part.slice(idx + 1).trim();
-      out[k] = decodeURIComponent(v);
+      try {
+        out[k] = decodeURIComponent(v);
+      } catch {
+        out[k] = v;
+      }
     }
   });
   return out;
@@ -206,10 +273,14 @@ function extractAdminToken(req, body = null) {
   return '';
 }
 
-function isAdminAuthenticated(req, body = null) {
+async function isAdminAuthenticated(req, body = null) {
   const token = extractAdminToken(req, body);
   return verifyAdminToken(token);
 }
+
+// ========================
+// CARTAS
+// ========================
 
 function createInitialData() {
   const now = new Date().toISOString();
@@ -241,28 +312,22 @@ function createInitialData() {
   ];
 }
 
-function ensureDataFile() {
-  ensureDataDir();
-  if (!fs.existsSync(DATA_FILE)) {
+async function ensureDataFile() {
+  const existing = await storageReadJson(KEY_LETTERS, DATA_FILE);
+  if (!Array.isArray(existing)) {
     const initial = createInitialData();
-    saveLetters(initial);
+    await storageWriteJson(KEY_LETTERS, DATA_FILE, initial);
+    return initial;
   }
+  return existing;
 }
 
-function readLetters() {
-  ensureDataFile();
-  try {
-    const raw = fs.readFileSync(DATA_FILE, 'utf8');
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
-  } catch (err) {
-    console.error('Erro ao ler cartas.json:', err);
-    return [];
-  }
+async function readLetters() {
+  return ensureDataFile();
 }
 
-function saveLetters(letters) {
-  atomicWriteJson(DATA_FILE, letters);
+async function saveLetters(letters) {
+  await storageWriteJson(KEY_LETTERS, DATA_FILE, letters);
 }
 
 function toPublicSummary(letter) {
@@ -289,11 +354,25 @@ function toFullLetter(letter) {
   };
 }
 
+// ========================
+// HELPERS HTTP
+// ========================
+
 function sendJson(res, statusCode, payload) {
   const body = JSON.stringify(payload);
   res.writeHead(statusCode, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store'
+  });
+  res.end(body);
+}
+
+function sendJsonWithHeaders(res, statusCode, payload, extraHeaders = {}) {
+  const body = JSON.stringify(payload);
+  res.writeHead(statusCode, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    ...extraHeaders
   });
   res.end(body);
 }
@@ -337,34 +416,24 @@ function sanitizeText(value, maxLen) {
   return value.trim().slice(0, maxLen);
 }
 
-function requireAdmin(req, res, body = null) {
-  if (!isAdminAuthenticated(req, body)) {
+async function requireAdmin(req, res, body = null) {
+  if (!(await isAdminAuthenticated(req, body))) {
     sendJson(res, 401, { erro: 'Acesso restrito ao administrador. Faça login na aba Admin.' });
     return false;
   }
   return true;
 }
 
-function sendJsonWithHeaders(res, statusCode, payload, extraHeaders = {}) {
-  const body = JSON.stringify(payload);
-  res.writeHead(statusCode, {
-    'Content-Type': 'application/json; charset=utf-8',
-    'Cache-Control': 'no-store',
-    ...extraHeaders
-  });
-  res.end(body);
-}
+// ========================
+// ROTAS DA API
+// ========================
 
 async function handleApi(req, res, pathname) {
   const method = req.method.toUpperCase();
 
-  // ========================
-  // ROTAS PÚBLICAS
-  // ========================
-
-  // GET /api/cartas — lista pública de envelopes lacrados (sem texto nem senha)
+  // GET /api/cartas — lista pública (sem texto nem senha)
   if (pathname === '/api/cartas' && method === 'GET') {
-    const letters = readLetters();
+    const letters = await readLetters();
     return sendJson(res, 200, {
       cartas: letters.map(toPublicSummary)
     });
@@ -381,7 +450,7 @@ async function handleApi(req, res, pathname) {
       return sendJson(res, 400, { erro: 'Digite a senha para abrir esta cartinha.' });
     }
 
-    const letters = readLetters();
+    const letters = await readLetters();
     const letter = letters.find((item) => item.id === id);
     if (!letter) {
       return sendJson(res, 404, { erro: 'Cartinha não encontrada.' });
@@ -396,10 +465,6 @@ async function handleApi(req, res, pathname) {
     });
   }
 
-  // ========================
-  // AUTENTICAÇÃO ADMIN
-  // ========================
-
   // POST /api/admin/login
   if (pathname === '/api/admin/login' && method === 'POST') {
     const body = await parseJsonBody(req);
@@ -409,12 +474,12 @@ async function handleApi(req, res, pathname) {
       return sendJson(res, 400, { erro: 'Informe a senha de administrador.' });
     }
 
-    if (!verifyAdminPassword(senha)) {
+    if (!(await verifyAdminPassword(senha))) {
       return sendJson(res, 401, { erro: 'Senha de administrador incorreta.' });
     }
 
-    const token = createAdminSession();
-    const letters = readLetters();
+    const token = await createAdminSession();
+    const letters = await readLetters();
     const isHttps = req.headers['x-forwarded-proto'] === 'https';
     const cookieFlags = isHttps
       ? 'Path=/; HttpOnly; SameSite=None; Secure; Max-Age=86400'
@@ -449,29 +514,29 @@ async function handleApi(req, res, pathname) {
 
   // GET /api/admin/me e POST /api/admin/sessao
   if (pathname === '/api/admin/me' && method === 'GET') {
-    return sendJson(res, 200, { autenticado: isAdminAuthenticated(req) });
+    return sendJson(res, 200, { autenticado: await isAdminAuthenticated(req) });
   }
   if (pathname === '/api/admin/sessao' && method === 'POST') {
     const body = await parseJsonBody(req);
-    return sendJson(res, 200, { autenticado: isAdminAuthenticated(req, body) });
+    return sendJson(res, 200, { autenticado: await isAdminAuthenticated(req, body) });
   }
 
   // POST /api/admin/senha — alterar senha do admin
   if (pathname === '/api/admin/senha' && method === 'POST') {
     const body = await parseJsonBody(req);
-    if (!requireAdmin(req, res, body)) return;
+    if (!(await requireAdmin(req, res, body))) return;
     const senhaAtual = typeof body.senhaAtual === 'string' ? body.senhaAtual.trim() : '';
     const novaSenha = typeof body.novaSenha === 'string' ? body.novaSenha.trim() : '';
 
-    if (!verifyAdminPassword(senhaAtual)) {
+    if (!(await verifyAdminPassword(senhaAtual))) {
       return sendJson(res, 401, { erro: 'A senha atual do administrador está incorreta.' });
     }
     if (novaSenha.length < 6) {
       return sendJson(res, 400, { erro: 'A nova senha de administrador deve ter pelo menos 6 caracteres.' });
     }
 
-    const config = readAdminConfig();
-    atomicWriteJson(ADMIN_FILE, {
+    const config = await readAdminConfig();
+    await storageWriteJson(KEY_ADMIN, ADMIN_FILE, {
       ...config,
       senhaHash: hashPassword(novaSenha),
       atualizadaEm: new Date().toISOString()
@@ -480,14 +545,10 @@ async function handleApi(req, res, pathname) {
     return sendJson(res, 200, { ok: true });
   }
 
-  // ========================
-  // GESTÃO DE CARTAS (SOMENTE ADMIN)
-  // ========================
-
   // GET /api/admin/cartas e POST /api/admin/cartas/listar
   if (pathname === '/api/admin/cartas' && method === 'GET') {
-    if (!requireAdmin(req, res)) return;
-    const letters = readLetters();
+    if (!(await requireAdmin(req, res))) return;
+    const letters = await readLetters();
     return sendJson(res, 200, {
       cartas: letters.map(toFullLetter)
     });
@@ -495,8 +556,8 @@ async function handleApi(req, res, pathname) {
 
   if (pathname === '/api/admin/cartas/listar' && method === 'POST') {
     const body = await parseJsonBody(req);
-    if (!requireAdmin(req, res, body)) return;
-    const letters = readLetters();
+    if (!(await requireAdmin(req, res, body))) return;
+    const letters = await readLetters();
     return sendJson(res, 200, {
       cartas: letters.map(toFullLetter)
     });
@@ -505,7 +566,7 @@ async function handleApi(req, res, pathname) {
   // POST /api/admin/cartas — criar nova cartinha
   if (pathname === '/api/admin/cartas' && method === 'POST') {
     const body = await parseJsonBody(req);
-    if (!requireAdmin(req, res, body)) return;
+    if (!(await requireAdmin(req, res, body))) return;
     const nome = sanitizeText(body.nome, 80);
     const mensagem = typeof body.mensagem === 'string' ? body.mensagem.trim().slice(0, 20000) : '';
     const senha = typeof body.senha === 'string' ? body.senha.trim() : '';
@@ -536,9 +597,9 @@ async function handleApi(req, res, pathname) {
       atualizadaEm: now
     };
 
-    const letters = readLetters();
+    const letters = await readLetters();
     letters.unshift(newLetter);
-    saveLetters(letters);
+    await saveLetters(letters);
 
     return sendJson(res, 201, {
       carta: toFullLetter(newLetter)
@@ -549,10 +610,10 @@ async function handleApi(req, res, pathname) {
   const adminItemMatch = pathname.match(/^\/api\/admin\/cartas\/([^/]+)$/);
   if (adminItemMatch && method === 'PUT') {
     const body = await parseJsonBody(req);
-    if (!requireAdmin(req, res, body)) return;
+    if (!(await requireAdmin(req, res, body))) return;
     const id = decodeURIComponent(adminItemMatch[1]);
 
-    const letters = readLetters();
+    const letters = await readLetters();
     const index = letters.findIndex((item) => item.id === id);
     if (index === -1) {
       return sendJson(res, 404, { erro: 'Cartinha não encontrada.' });
@@ -588,7 +649,7 @@ async function handleApi(req, res, pathname) {
     };
 
     letters[index] = updated;
-    saveLetters(letters);
+    await saveLetters(letters);
 
     return sendJson(res, 200, {
       carta: toFullLetter(updated)
@@ -597,17 +658,17 @@ async function handleApi(req, res, pathname) {
 
   if (adminItemMatch && method === 'DELETE') {
     const body = await parseJsonBody(req);
-    if (!requireAdmin(req, res, body)) return;
+    if (!(await requireAdmin(req, res, body))) return;
     const id = decodeURIComponent(adminItemMatch[1]);
 
-    const letters = readLetters();
+    const letters = await readLetters();
     const index = letters.findIndex((item) => item.id === id);
     if (index === -1) {
       return sendJson(res, 404, { erro: 'Cartinha não encontrada.' });
     }
 
     letters.splice(index, 1);
-    saveLetters(letters);
+    await saveLetters(letters);
 
     return sendJson(res, 200, { ok: true });
   }
@@ -615,7 +676,9 @@ async function handleApi(req, res, pathname) {
   return sendJson(res, 404, { erro: 'Rota da API não encontrada.' });
 }
 
-const ROOT_PUBLIC_FILES = new Set(['index.html', 'styles.css', 'app.js']);
+// ========================
+// ARQUIVOS ESTÁTICOS
+// ========================
 
 function resolvePublicDir() {
   if (fs.existsSync(path.join(__dirname, 'public', 'index.html'))) {
@@ -671,8 +734,9 @@ function serveStatic(req, res, pathname) {
   });
 }
 
-ensureAdminConfig();
-ensureDataFile();
+// ========================
+// INICIALIZAÇÃO
+// ========================
 
 const server = http.createServer(async (req, res) => {
   try {
@@ -694,10 +758,25 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-server.listen(PORT, HOST, () => {
-  console.log(`Cartinhas do Breno rodando em http://${HOST}:${PORT}`);
-  console.log(`Pasta de dados: ${DATA_DIR}`);
-});
+async function start() {
+  try {
+    await ensureAdminConfig();
+    await ensureDataFile();
+  } catch (err) {
+    console.error('Aviso na inicialização do armazenamento:', err.message);
+  }
+
+  server.listen(PORT, HOST, () => {
+    console.log(`Cartinhas do Breno rodando em http://${HOST}:${PORT}`);
+    if (USE_UPSTASH) {
+      console.log('Armazenamento: Upstash Redis (persistente na nuvem)');
+    } else {
+      console.log(`Armazenamento: arquivo local (${DATA_DIR})`);
+    }
+  });
+}
+
+start();
 
 function shutdown() {
   server.close(() => process.exit(0));
