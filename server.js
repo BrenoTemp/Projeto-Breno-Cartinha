@@ -7,7 +7,9 @@ const PORT = Number(process.env.PORT) || 3000;
 const HOST = '0.0.0.0';
 
 const PUBLIC_DIR = path.join(__dirname, 'public');
-const DATA_DIR = path.join(__dirname, 'data');
+const DATA_DIR = process.env.DATA_DIR
+  ? path.resolve(process.env.DATA_DIR)
+  : path.join(__dirname, 'data');
 const DATA_FILE = path.join(DATA_DIR, 'cartas.json');
 const ADMIN_FILE = path.join(DATA_DIR, 'admin.json');
 
@@ -613,6 +615,15 @@ async function handleApi(req, res, pathname) {
   return sendJson(res, 404, { erro: 'Rota da API não encontrada.' });
 }
 
+const ROOT_PUBLIC_FILES = new Set(['index.html', 'styles.css', 'app.js']);
+
+function resolvePublicDir() {
+  if (fs.existsSync(path.join(__dirname, 'public', 'index.html'))) {
+    return { dir: path.join(__dirname, 'public'), restrictedToAllowlist: false };
+  }
+  return { dir: __dirname, restrictedToAllowlist: true };
+}
+
 function serveStatic(req, res, pathname) {
   let relPath = pathname === '/' ? '/index.html' : pathname;
   try {
@@ -623,17 +634,23 @@ function serveStatic(req, res, pathname) {
     return;
   }
 
-  const normalized = path.normalize(relPath).replace(/^(\.\.[/\\])+/, '');
-  let filePath = path.join(PUBLIC_DIR, normalized);
+  const { dir: publicDir, restrictedToAllowlist } = resolvePublicDir();
+  const normalized = path.normalize(relPath).replace(/^(\.\.[/\\])+/, '').replace(/^[/\\]+/, '');
 
-  if (!filePath.startsWith(PUBLIC_DIR)) {
-    res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
-    res.end('Acesso negado');
-    return;
-  }
-
-  if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
-    filePath = path.join(PUBLIC_DIR, 'index.html');
+  let filePath;
+  if (restrictedToAllowlist) {
+    const safeName = ROOT_PUBLIC_FILES.has(normalized) ? normalized : 'index.html';
+    filePath = path.join(publicDir, safeName);
+  } else {
+    filePath = path.join(publicDir, normalized);
+    if (!filePath.startsWith(publicDir)) {
+      res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('Acesso negado');
+      return;
+    }
+    if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+      filePath = path.join(publicDir, 'index.html');
+    }
   }
 
   const ext = path.extname(filePath).toLowerCase();
@@ -641,6 +658,7 @@ function serveStatic(req, res, pathname) {
 
   fs.readFile(filePath, (err, content) => {
     if (err) {
+      console.error('Erro ao ler arquivo estático:', filePath, err.message);
       res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
       res.end('Erro interno ao carregar arquivo.');
       return;
@@ -678,6 +696,7 @@ const server = http.createServer(async (req, res) => {
 
 server.listen(PORT, HOST, () => {
   console.log(`Cartinhas do Breno rodando em http://${HOST}:${PORT}`);
+  console.log(`Pasta de dados: ${DATA_DIR}`);
 });
 
 function shutdown() {
